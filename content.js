@@ -1,10 +1,19 @@
 (() => {
   'use strict';
   const BUTTON = 'xqb-button';
+  const HIDDEN_POST = 'xqb-hidden-post';
+  const hiddenPosts = new WeakMap();
+  const BLOCK_INTERVAL_MS = 3000;
   const submitted = new Set();
-  let busy = false;
+  const pending = new Map();
+  const queue = [];
+  let draining = false;
+  let nextBlockAt = 0;
+  let batchTotal = 0;
+  let batchFailed = 0;
   let scheduled = false;
   let toastTimer;
+  let progressTimer;
 
   function handleFromLink(link) {
     try {
@@ -76,18 +85,105 @@
 
   function refreshButtons() {
     for (const button of document.querySelectorAll(`.${BUTTON}`)) {
-      const done = submitted.has(button.dataset.handle.toLowerCase());
-      button.disabled = busy || done;
+      const key = button.dataset.handle.toLowerCase();
+      const done = submitted.has(key);
+      const waiting = pending.has(key);
+      button.disabled = done || waiting;
       button.textContent = done ? '已提交' : 'Block';
-      button.title = done ? '已提交屏蔽，请以 X 的屏蔽列表为准' : `屏蔽 @${button.dataset.handle}（会自动确认）`;
+      button.title = done ? '已提交屏蔽，请以 X 的屏蔽列表为准'
+        : waiting ? `@${button.dataset.handle} 已加入屏蔽队列` : `将 @${button.dataset.handle} 加入屏蔽队列（会自动确认）`;
       button.setAttribute('aria-label', button.title);
     }
   }
 
-  async function block(article, handle) {
-    if (busy) return;
-    const current = author(article);
-    if (!current || current.key !== handle.toLowerCase()) {
+  function renderProgress() {
+    let panel = document.getElementById('xqb-progress');
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = 'xqb-progress';
+      panel.innerHTML = '<div class="xqb-progress-ring" role="progressbar" aria-label="屏蔽队列进度" aria-valuemin="0"></div><span role="status"></span>';
+      document.body.append(panel);
+    }
+    const [ring, status] = panel.children;
+    const finished = batchTotal - pending.size;
+    ring.style.setProperty('--xqb-progress', `${100 * finished / batchTotal}%`);
+    ring.setAttribute('aria-valuemax', batchTotal);
+    ring.setAttribute('aria-valuenow', finished);
+    status.textContent = pending.size
+      ? `待处理 ${pending.size} · ${finished}/${batchTotal}`
+      : `已处理 ${finished}/${batchTotal}${batchFailed ? ` · 未完成 ${batchFailed}` : ''}`;
+    panel.hidden = false;
+  }
+
+  function postId(article) {
+    const href = article.querySelector('[data-testid="User-Name"] time')?.closest('a')?.getAttribute('href');
+    return href?.match(/\/status\/(\d+)(?:[/?#]|$)/)?.[1] ?? null;
+  }
+
+  function restorePost(entry) {
+    const { article } = entry;
+    if (hiddenPosts.get(article) !== entry) return;
+    hiddenPosts.delete(article);
+    article.classList.remove(HIDDEN_POST);
+  }
+
+  function hidePost(entry, article) {
+    if (entry.article !== article) restorePost(entry);
+    entry.article = article;
+    hiddenPosts.set(article, entry);
+    article.classList.add(HIDDEN_POST);
+  }
+
+  function enqueue(article, handle) {
+    const key = handle.toLowerCase();
+    if (pending.has(key) || submitted.has(key) || author(article)?.key !== key) return;
+    if (!draining) {
+      clearTimeout(progressTimer);
+      batchTotal = 0;
+      batchFailed = 0;
+    }
+    const entry = { article, handle, key, id: postId(article) };
+    hidePost(entry, article);
+    pending.set(key, entry);
+    queue.push(entry);
+    batchTotal++;
+    refreshButtons();
+    renderProgress();
+    if (!draining) void drainQueue();
+  }
+
+  async function drainQueue() {
+    draining = true;
+    while (queue.length) {
+      // Pace from the actual native confirmation, not from the time of enqueue.
+      let delay;
+      while ((delay = nextBlockAt - performance.now()) > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
+      }
+      const entry = queue.shift();
+      // A timeline refresh can replace the queued article before the next frame.
+      if (!entry.article.isConnected || hiddenPosts.get(entry.article) !== entry) scan();
+      const { article, handle, key } = entry;
+      const ok = await block(article, handle, entry.id);
+      if (!ok) {
+        batchFailed++;
+        restorePost(entry);
+      }
+      pending.delete(key);
+      refreshButtons();
+      renderProgress();
+    }
+    draining = false;
+    progressTimer = setTimeout(() => {
+      const panel = document.getElementById('xqb-progress');
+      if (panel) panel.hidden = true;
+    }, 4000);
+  }
+
+  async function block(article, handle, expectedId) {
+    const current = article.isConnected && author(article);
+    const id = current && postId(article);
+    if (!current || current.key !== handle.toLowerCase() || (expectedId && id && expectedId !== id)) {
       notify('推文已更新，请重新点击对应用户的 Block 按钮。');
       return;
     }
@@ -101,8 +197,6 @@
       notify('找不到这条推文的更多菜单，无法自动屏蔽。');
       return;
     }
-    busy = true;
-    refreshButtons();
     let ownedMenu = null;
     let clickedBlock = false;
     try {
@@ -131,45 +225,93 @@
         }
         return { confirm, dialog };
       });
-      confirmation.confirm.click();
+      try {
+        confirmation.confirm.click();
+      } finally {
+        nextBlockAt = performance.now() + BLOCK_INTERVAL_MS;
+      }
       await waitFor(() => !visible(confirmation.dialog), 10000);
       submitted.add(current.key);
       notify(`已通过 X 原生界面提交屏蔽 @${handle}；结果以 X 的提示和屏蔽列表为准。`);
+      return true;
     } catch (error) {
       // Close only our own menu. Leave any confirmation open for manual review.
       if (!clickedBlock && visible(ownedMenu)) {
         ownedMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
       }
       notify(error.message || '无法自动屏蔽，请使用 X 原生菜单。');
-    } finally {
-      busy = false;
-      refreshButtons();
+      return false;
     }
+  }
+
+  function headerSlot(article) {
+    const caret = article.querySelector('[data-testid="caret"]');
+    if (!caret || caret.closest('article') !== article) return null;
+    const grok = article.querySelector('[data-testid="grokImgGen"], [aria-label*="Grok" i]:is(button, [role="button"])');
+    if (grok?.closest('article') === article) {
+      let slot = grok.closest('button, [role="button"]') || grok;
+      // Use Grok only when it shares the header actions group with More.
+      while (slot.parentElement !== article && !slot.parentElement.contains(caret)) {
+        slot = slot.parentElement;
+      }
+      if (slot.parentElement !== article && !slot.contains(caret)) return { slot, byGrok: true };
+    }
+    // More is stable across localized Grok labels and X layout experiments.
+    // Step outside native single-control wrappers before inserting Block.
+    let slot = caret.closest('button, [role="button"]') || caret;
+    while (slot.parentElement !== article && [...slot.parentElement.children].every(
+      child => child === slot || child.classList.contains(BUTTON)
+    )) {
+      slot = slot.parentElement;
+    }
+    return { slot, byGrok: false };
   }
 
   function scan() {
     scheduled = false;
     for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
       const user = author(article);
-      if (!user) continue;
-      let button = article.querySelector(`.${BUTTON}`);
-      if (button && (button.dataset.handle.toLowerCase() !== user.key || button.parentElement !== user.name)) {
-        button.remove();
-        button = null;
+      const hidden = hiddenPosts.get(article);
+      if (hidden && hidden.key !== user?.key) {
+        restorePost(hidden);
+      } else if (hidden) {
+        const id = postId(article);
+        if (hidden.id && id && hidden.id !== id) restorePost(hidden);
+        else hidden.id ??= id;
       }
-      if (button) continue;
-      button = document.createElement('button');
-      button.type = 'button';
-      button.className = BUTTON;
+      if (!user) continue;
+      const waiting = pending.get(user.key);
+      if (waiting && waiting.article !== article) {
+        const id = postId(article);
+        if (waiting.id ? id === waiting.id : !waiting.article.isConnected) {
+          waiting.id ??= id;
+          hidePost(waiting, article);
+        }
+      }
+      if (hiddenPosts.has(article) && !article.classList.contains(HIDDEN_POST)) article.classList.add(HIDDEN_POST);
+      let button = article.querySelector(`.${BUTTON}`);
+      if (!button) {
+        button = document.createElement('button');
+        button.type = 'button';
+        button.className = BUTTON;
+        button.addEventListener('click', event => {
+          event.preventDefault();
+          event.stopPropagation();
+          enqueue(article, button.dataset.handle);
+        });
+        // Prevent a click on this control from opening the tweet itself.
+        button.addEventListener('pointerdown', event => event.stopPropagation());
+      }
       button.dataset.handle = user.handle;
-      button.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        void block(article, button.dataset.handle);
-      });
-      // Prevent a click on this control from opening the tweet itself.
-      button.addEventListener('pointerdown', event => event.stopPropagation());
-      user.name.append(button);
+      const position = headerSlot(article);
+      button.classList.toggle('xqb-button-in-header', Boolean(position));
+      button.classList.toggle('xqb-button-by-grok', Boolean(position?.byGrok));
+      if (position) {
+        const { slot } = position;
+        if (slot.nextElementSibling !== button) slot.after(button);
+      } else if (button.parentElement !== user.name) {
+        user.name.append(button);
+      }
     }
     refreshButtons();
   }
@@ -178,12 +320,13 @@
     // Ignore our own label/status changes to prevent observer feedback loops.
     if (!records.some(record => {
       const target = record.target instanceof Element ? record.target : record.target.parentElement;
-      return !target?.closest(`.${BUTTON}, #xqb-toast`);
+      if (record.attributeName === 'class') return hiddenPosts.has(target) && !target.classList.contains(HIDDEN_POST);
+      return !target?.closest(`.${BUTTON}, #xqb-toast, #xqb-progress`);
     })) return;
     if (scheduled) return;
     scheduled = true;
     requestAnimationFrame(scan);
   });
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'data-testid', 'aria-label', 'class'] });
   scan();
 })();

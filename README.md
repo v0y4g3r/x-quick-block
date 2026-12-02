@@ -1,6 +1,6 @@
 # X Quick Block
 
-A Chrome Manifest V3 extension that adds a `Block` button next to author names in posts and replies on x.com and twitter.com. Supports dynamically loaded posts and in-page navigation.
+A Chrome Manifest V3 extension that adds a `Block` button at the right end of the header actions in posts and replies on x.com and twitter.com. It sits next to Grok when recognized, or next to the More (⋯) menu otherwise. If there is no More menu, it falls back to the author's name. Supports dynamically loaded posts and in-page navigation.
 
 ## Installation
 
@@ -17,9 +17,9 @@ A Chrome Manifest V3 extension that adds a `Block` button next to author names i
 
 ## Usage
 
-Click `Block` next to an author. The extension opens that post's native menu, verifies the `@handle`, selects the native block action, and automatically confirms it. **One click performs a real block without asking for additional confirmation.** To undo a block, use X's blocked accounts settings.
+Click `Block` on a post or reply to queue its author. The extension processes the queue in order, verifies each `@handle` in X's native UI, and spaces native confirmations at least three seconds apart within the tab. **Clicking Block authorizes a real block without an additional confirmation from you.** This spacing does not guarantee that X will accept the request. To undo a block, use X's blocked accounts settings.
 
-Other Block buttons are temporarily disabled while an operation is in progress to avoid overlapping menus. After submission, buttons for the same account on the current page display `已提交` (Submitted). The extension does not hide posts itself; X controls whether they disappear.
+The progress ring at the top right shows pending and processed entries. Duplicate clicks for the same queued account are disabled. Failed entries are not retried automatically, and reloading or closing the tab clears the queue. The clicked post or reply is hidden immediately while it is queued and restored if the native flow fails. This is a local display change, not confirmation that X blocked the account. After submission, other visible buttons for the same account display `已提交` (Submitted).
 
 The Block button is in English; status messages and notifications are currently in Chinese.
 
@@ -27,7 +27,7 @@ The Block button is in English; status messages and notifications are currently 
 
 - Runs only on X and Twitter HTTPS pages. Does not request storage, cookie, or additional browser permissions.
 - No background service, login-token access, private API calls, or data uploads.
-- Acts only on the author you explicitly click; does not perform automatic bulk blocking.
+- Only queues authors whose Block button you explicitly click; does not discover or add accounts automatically.
 - Asks you to close any existing menu or dialog before starting.
 - Both the menu and confirmation dialog must contain the target account's `@handle`. If they do not match, the extension stops rather than selecting another action or unblocking anyone.
 - Submitted means the native confirmation button was clicked and the dialog disappeared; **it is not server-side verification of success**. Check X's feedback and blocked accounts list. If a network error occurs, refresh the page before retrying.
